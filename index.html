@@ -1467,6 +1467,12 @@
     };
 
     const $ = (id) => document.getElementById(id);
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    const r2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+    const r3 = (n) => Math.round(Number(n) * 1000) / 1000;
+    const owns = (x, c, nameKey) => x.customerId != null ? x.customerId === c.id : x[nameKey] === c.name;
+    const countItems = (list) => list.reduce((a, i) => a + (i.byWeight ? (i.qty > (i.returnedQty || 0) ? 1 : 0) : i.qty - (i.returnedQty || 0)), 0);
+    const received = (s) => s.method === 'دين' ? Math.min(s.paid || 0, s.total) : s.total;
     const fmt = (n) => Number(n || 0).toFixed(2) + ' ₪';
     let state = loadState();
     let cart = [];
@@ -1492,13 +1498,25 @@
         state.updatedAt = Date.now();
         try { localStorage.setItem(PENDING_SYNC_KEY, '1'); } catch (e) {}
       }
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-      } catch (e) {}
+      if (storageReady) idbSet('state', state).catch(() => showToast('تحذير: تعذّر الحفظ، صدّر نسخة احتياطية'));
       if (!skipCloud && typeof window.fbSchedulePush === 'function') {
         window.fbSchedulePush();
       }
     }
+
+    let storageReady = false;
+    const idb = new Promise((ok, no) => {
+      const r = indexedDB.open('market_pos', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => no(r.error);
+    });
+    const idbRun = async (mode, op) => {
+      const t = (await idb).transaction('kv', mode), r = op(t.objectStore('kv'));
+      return new Promise((ok, no) => { t.oncomplete = () => ok(r.result); t.onabort = () => no(t.error); });
+    };
+    const idbGet = (k) => idbRun('readonly', s => s.get(k));
+    const idbSet = (k, v) => idbRun('readwrite', s => s.put(v, k));
 
     function showToast(msg) {
       const t = $('toast');
@@ -1604,7 +1622,7 @@
               ${s.method === 'دين' ? '⏱' : '✓'}
             </span>
             <div>
-              <div class="row-title">${s.customerName} <span class="inv-tag">#${s.id}</span></div>
+              <div class="row-title">${esc(s.customerName)} <span class="inv-tag">#${s.id}</span></div>
               <div class="row-sub">${s.dateStr}</div>
             </div>
           </div>
@@ -1635,8 +1653,8 @@
             <div class="row-main">
               <span class="status-dot" style="background:var(--primary-light);border-radius:12px">📦</span>
               <div>
-                <div class="row-title">${p.name}</div>
-                <div class="row-sub">المتوفر: ${p.qty} ${p.unit}</div>
+                <div class="row-title">${esc(p.name)}</div>
+                <div class="row-sub">المتوفر: ${p.qty} ${esc(p.unit)}</div>
               </div>
             </div>
             <div style="display:flex;align-items:center;gap:10px">
@@ -1650,14 +1668,52 @@
       renderCart();
     }
 
+    function stockOk(id, qty) {
+      const p = state.products.find(x => x.id === id);
+      if (p && qty > p.qty + 1e-9) { showToast(`المتوفر من ${p.name}: ${p.qty} ${p.unit}`); return false; }
+      return true;
+    }
     function addToCart(id) {
       const p = state.products.find(x => x.id === id);
       if (!p) return;
+      if (p.byPiece === false) return openWeightModal(p);
       const ex = cart.find(i => i.id === id && !i.isManual);
-      if (ex) ex.qty++;
-      else cart.push({ id: p.id, name: p.name, price: p.price, cost: p.cost || 0, qty: 1, isManual: false });
+      const qty = ex ? ex.qty + 1 : 1;
+      if (!stockOk(id, qty)) return;
+      if (ex) ex.qty = qty;
+      else cart.push({ id: p.id, name: p.name, price: p.price, cost: p.cost || 0, qty, unit: p.unit, byWeight: false, isManual: false });
       renderCart();
       showToast(`تمت إضافة ${p.name}`);
+    }
+    function setQty(idx, qty) {
+      if (stockOk(cart[idx].id, qty) || cart[idx].isManual) cart[idx].qty = r3(qty);
+      renderCart();
+    }
+    function openWeightModal(p) {
+      if (p.qty <= 0) return showToast('الكمية غير متوفرة');
+      const ex = cart.find(i => i.id === p.id && !i.isManual);
+      const qty = ex ? ex.qty : Math.min(1, p.qty);
+      openModal(esc(p.name), `
+        <div class="row-sub" style="margin-bottom:12px">${fmt(p.price)} لكل ${esc(p.unit)} · المتوفر: ${p.qty}</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <div class="field"><label>الوزن (${esc(p.unit)})</label><input id="wQty" type="number" inputmode="decimal" step="0.001" value="${qty}"></div>
+          <div class="field"><label>أو المبلغ (₪)</label><input id="wAmt" type="number" inputmode="decimal" step="0.5" value="${r2(qty * p.price)}"></div>
+        </div>
+        <button class="primary-btn full" id="wAdd">🛒 إضافة إلى السلة</button>
+      `);
+      let weight = qty;
+      $('wQty').oninput = () => { weight = Number($('wQty').value); $('wAmt').value = r2(weight * p.price); };
+      $('wAmt').oninput = () => { weight = r3(Number($('wAmt').value) / p.price); $('wQty').value = weight; };
+      $('wAdd').onclick = () => {
+        const w = r3(weight);
+        if (!(w > 0)) return showToast('أدخل وزناً أكبر من صفر');
+        if (!stockOk(p.id, w)) return;
+        if (ex) ex.qty = w;
+        else cart.push({ id: p.id, name: p.name, price: p.price, cost: p.cost || 0, qty: w, unit: p.unit, byWeight: true, isManual: false });
+        closeModal();
+        renderCart();
+        switchPosTab('cart');
+      };
     }
 
     function openManualItemModal() {
@@ -1694,22 +1750,22 @@
     }
 
     function getCartTotals() {
-      const sub = cart.reduce((a, b) => a + b.price * b.qty, 0);
+      const sub = r2(cart.reduce((a, b) => a + r2(b.price * b.qty), 0));
       const disc = Math.max(0, Number($('posDiscountInput').value || 0));
-      const total = Math.max(0, sub - disc);
+      const total = r2(Math.max(0, sub - disc));
       return { sub, disc, total };
     }
 
     function updateCartSummary() {
       const { sub, total } = getCartTotals();
-      const count = cart.reduce((a, b) => a + b.qty, 0);
+      const count = countItems(cart);
       $('cartSubTotal').textContent = fmt(sub);
       $('cartItemsSummary').textContent = `${count} منتج · الإجمالي`;
       $('cartFinalTotal').textContent = fmt(total);
     }
 
     function renderCart() {
-      const count = cart.reduce((a, b) => a + b.qty, 0);
+      const count = countItems(cart);
       $('posCartCount').textContent = count;
       $('posClearBtn').style.display = cart.length ? 'grid' : 'none';
 
@@ -1719,18 +1775,24 @@
         return;
       }
       $('posCartFooter').style.display = 'block';
-      $('posCartList').innerHTML = cart.map((i, idx) => `
+      $('posCartList').innerHTML = cart.map((i, idx) => i.byWeight ? `
+        <div class="card" style="padding:12px 14px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px">
+          <b style="font-size:15px;flex:1">${esc(i.name)}</b>
+          <strong style="color:var(--success);font-size:16px">${fmt(r2(i.price * i.qty))}</strong>
+          <button class="icon-btn danger-soft" style="width:34px;height:34px" onclick="cart.splice(${idx},1);renderCart()" title="حذف العنصر">🗑</button>
+        </div>
+      ` : `
         <div class="card" style="padding:12px 14px;margin-bottom:10px">
           <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:10px">
             <div>
-              <b style="font-size:15px">${i.name}</b>
+              <b style="font-size:15px">${esc(i.name)}</b>
               <div class="row-sub">${fmt(i.price)} للوحدة</div>
             </div>
-            <strong style="color:var(--success);font-size:16px">${fmt(i.price * i.qty)}</strong>
+            <strong style="color:var(--success);font-size:16px">${fmt(r2(i.price * i.qty))}</strong>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center">
             <div style="display:flex;align-items:center;gap:10px;background:var(--surface-alt);padding:4px 8px;border-radius:10px;border:1px solid var(--border)">
-              <button class="icon-btn" style="width:28px;height:28px;border:none;background:transparent;font-weight:800" onclick="cart[${idx}].qty++;renderCart()">+</button>
+              <button class="icon-btn" style="width:28px;height:28px;border:none;background:transparent;font-weight:800" onclick="setQty(${idx}, cart[${idx}].qty+1)">+</button>
               <b style="min-width:18px;text-align:center">${i.qty}</b>
               <button class="icon-btn" style="width:28px;height:28px;border:none;background:transparent;font-weight:800" onclick="cart[${idx}].qty--;if(cart[${idx}].qty<=0)cart.splice(${idx},1);renderCart()">-</button>
             </div>
@@ -1761,7 +1823,7 @@
         <div class="checkout-blue-box">
           <div style="display:flex;justify-content:space-between;font-size:13px;opacity:0.95;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.2)">
             <span>العميل</span>
-            <b>${custName}</b>
+            <b>${esc(custName)}</b>
           </div>
           <div style="display:flex;justify-content:space-between;font-size:13px;opacity:0.9;margin-bottom:6px">
             <span>المجموع الفرعي</span>
@@ -1837,11 +1899,15 @@
       const custObj = state.customers.find(c => c.id === selectedPosCustomerId);
       const custName = custObj ? custObj.name : 'عميل مباشر';
 
+      if (selectedPayMethod !== 'دين' && paid < total - 0.001) return showToast('المبلغ أقل من الإجمالي، اختر "دين" لتسجيل الباقي');
+      if (selectedPayMethod === 'دين' && (paid < 0 || paid > total)) return showToast('المبلغ المدفوع غير صحيح');
+      if (cart.some(i => !i.isManual && !stockOk(i.id, i.qty))) return;
+
       // Deduct stock
       cart.forEach(item => {
         if (!item.isManual) {
           const p = state.products.find(x => x.id === item.id);
-          if (p) p.qty = Math.max(0, p.qty - item.qty);
+          if (p) p.qty = r3(Math.max(0, p.qty - item.qty));
         }
       });
 
@@ -1862,7 +1928,7 @@
         disc,
         total,
         costTotal,
-        itemsCount: cart.reduce((a, b) => a + b.qty, 0),
+        itemsCount: countItems(cart),
         items: cart.map(item => ({
           id: item.id,
           name: item.name,
@@ -1870,6 +1936,7 @@
           cost: Number(item.cost || 0),
           qty: Number(item.qty || 1),
           returnedQty: 0,
+          byWeight: !!item.byWeight,
           isManual: !!item.isManual
         })),
         returnedTotal: 0,
@@ -1933,7 +2000,7 @@
         <div class="list-row" style="cursor:pointer;border-color:${selectedPosCustomerId === c.id ? 'var(--primary)' : 'var(--border)'}" onclick="selectPosCustomer(${c.id})">
           <div class="row-main">
             <span class="letter-avatar" style="background:${c.color};width:34px;height:34px;font-size:14px">${c.name[0]}</span>
-            <div><b style="font-size:13px">${c.name}</b><div class="row-sub">${c.phone || ''}</div></div>
+            <div><b style="font-size:13px">${esc(c.name)}</b><div class="row-sub">${esc(c.phone || '')}</div></div>
           </div>
         </div>
       `).join('');
@@ -1974,9 +2041,9 @@
               <div class="row-main">
                 <span class="status-dot" style="background:var(--primary-light);border-radius:12px">📦</span>
                 <div>
-                  <b style="font-size:15px">${p.name}</b>
-                  <div class="row-sub">${p.qty} ${p.unit} · ${p.cat}</div>
-                  <div class="row-sub" style="font-family:monospace">${p.barcode || ''}</div>
+                  <b style="font-size:15px">${esc(p.name)}</b>
+                  <div class="row-sub">${p.qty} ${esc(p.unit)} · ${esc(p.cat)}</div>
+                  <div class="row-sub" style="font-family:monospace">${esc(p.barcode || '')}</div>
                 </div>
               </div>
               <div style="text-align:left">
@@ -2000,7 +2067,7 @@
       const p = id ? state.products.find(x => x.id === id) : { name: '', byPiece: true, barcode: '', cost: '', price: '', qty: 0, unit: 'قطعة', cat: 'عام' };
       const isWeight = !p.byPiece;
       openModal(id ? 'تعديل المنتج' : 'إضافة منتج جديد', `
-        <div class="field"><label>* اسم المنتج</label><input id="mPName" value="${p.name}" placeholder="أدخل اسم المنتج"></div>
+        <div class="field"><label>* اسم المنتج</label><input id="mPName" value="${esc(p.name)}" placeholder="أدخل اسم المنتج"></div>
         <div class="sell-type-box ${isWeight ? 'is-weight' : ''}" id="sellTypeBox">
           <div>
             <b id="sellTypeTitle" style="font-size:13px">${isWeight ? 'تباع بالوزن' : 'تباع بالقطعة'}</b>
@@ -2014,7 +2081,7 @@
         <div class="field">
           <label>الباركود</label>
           <div style="display:flex;gap:8px">
-            <input id="mPBarcode" value="${p.barcode || ''}" placeholder="رقم الباركود" style="flex:1">
+            <input id="mPBarcode" value="${esc(p.barcode || '')}" placeholder="رقم الباركود" style="flex:1">
             <button type="button" class="icon-btn primary-soft" style="width:42px;height:42px" title="مسح الباركود" onclick="showToast('ميزة الكاميرا للباركود غير متاحة في المتصفح المحلي')">|||</button>
           </div>
         </div>
@@ -2028,9 +2095,9 @@
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
           <div class="field"><label>الكمية</label><input id="mPQty" type="number" step="0.01" value="${p.qty}"></div>
-          <div class="field"><label>الوحدة</label><input id="mPUnit" value="${p.unit}"></div>
+          <div class="field"><label>الوحدة</label><input id="mPUnit" value="${esc(p.unit)}"></div>
         </div>
-        <div class="field"><label>الفئة</label><input id="mPCat" value="${p.cat}"></div>
+        <div class="field"><label>الفئة</label><input id="mPCat" value="${esc(p.cat)}"></div>
         <div class="checkout-actions" style="margin-top:8px">
           <button class="secondary-btn" onclick="closeModal()">إلغاء</button>
           <button class="primary-btn" onclick="saveProduct(${id || 'null'})">حفظ</button>
@@ -2100,8 +2167,8 @@
           <div class="row-main">
             <span class="letter-avatar" style="background:${c.color || '#1858d6'}">${c.name[0]}</span>
             <div>
-              <b style="font-size:14px">${c.name}</b>
-              <div class="row-sub">${c.phone || 'بدون رقم هاتف'}</div>
+              <b style="font-size:14px">${esc(c.name)}</b>
+              <div class="row-sub">${esc(c.phone || 'بدون رقم هاتف')}</div>
             </div>
           </div>
           <div style="display:flex;gap:6px" onclick="event.stopPropagation()">
@@ -2115,9 +2182,9 @@
     function openCustomerModal(id = null) {
       const c = id ? state.customers.find(x => x.id === id) : { name: '', phone: '', addr: '' };
       openModal(id ? 'تعديل العميل' : 'إضافة عميل جديد', `
-        <div class="field"><label>* الاسم</label><input id="mCName" value="${c.name}"></div>
-        <div class="field"><label>رقم الهاتف</label><input id="mCPhone" value="${c.phone}"></div>
-        <div class="field"><label>العنوان</label><input id="mCAddr" value="${c.addr || ''}"></div>
+        <div class="field"><label>* الاسم</label><input id="mCName" value="${esc(c.name)}"></div>
+        <div class="field"><label>رقم الهاتف</label><input id="mCPhone" value="${esc(c.phone)}"></div>
+        <div class="field"><label>العنوان</label><input id="mCAddr" value="${esc(c.addr || '')}"></div>
         <button class="primary-btn full" onclick="saveCustomer(${id || 'null'})">حفظ</button>
       `);
     }
@@ -2163,8 +2230,8 @@
         const absBal = Math.abs(c.balance || 0);
         const isOpen = expandedDebtCustId === c.id;
 
-        const cSales = state.sales.filter(s => (s.customerId === c.id || s.customerName === c.name) && s.method === 'دين');
-        const cPays = state.debtPayments.filter(p => p.customerId === c.id || p.name === c.name);
+        const cSales = state.sales.filter(s => (owns(s, c, 'customerName')) && s.method === 'دين');
+        const cPays = state.debtPayments.filter(p => owns(p, c, 'name'));
         const totalDebtAmt = cSales.reduce((a, b) => a + Math.max(0, b.total - (b.paid || 0)), 0);
         const totalPayAmt = cPays.reduce((a, b) => a + (b.amount || 0), 0);
         const totalDiscAmt = cPays.reduce((a, b) => a + (b.discount || 0), 0);
@@ -2180,8 +2247,8 @@
               <div class="row-main">
                 <span class="letter-avatar" style="background:${c.color || '#dc2626'}">${c.name[0]}</span>
                 <div>
-                  <b style="font-size:14px">${c.name}</b>
-                  <div class="row-sub">${c.phone || 'بدون رقم هاتف'}</div>
+                  <b style="font-size:14px">${esc(c.name)}</b>
+                  <div class="row-sub">${esc(c.phone || 'بدون رقم هاتف')}</div>
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:10px">
@@ -2280,8 +2347,8 @@
       }
       $('stmtBalance').textContent = fmt(Math.abs(bal) < 0.005 ? 0 : Math.abs(bal));
 
-      const allSales = state.sales.filter(s => s.customerId === c.id || s.customerName === c.name);
-      const allPays = state.debtPayments.filter(p => p.customerId === c.id || p.name === c.name);
+      const allSales = state.sales.filter(s => owns(s, c, 'customerName'));
+      const allPays = state.debtPayments.filter(p => owns(p, c, 'name'));
 
       const totPurchases = allSales.reduce((a, b) => a + b.total, 0);
       const totPays = allPays.reduce((a, b) => a + b.amount, 0);
@@ -2305,7 +2372,7 @@
           type: 'sale',
           title: s.method === 'دين' ? 'مشتريات (دين)' : 'مشتريات',
           sub: `فاتورة #${s.id} · ${s.itemsCount || 1} منتج · ${s.method}`,
-          delta: s.method === 'دين' ? Math.max(0, s.total - (s.paid || 0)) : 0,
+          delta: s.method === 'دين' ? r2(s.total - (s.paid || 0)) : 0,
           amount: s.total,
           isCredit: false
         });
@@ -2345,8 +2412,8 @@
             </span>
             <div>
               <b style="font-size:14px">${ev.title}</b>
-              <div class="row-sub">${ev.sub}</div>
-              <div class="row-sub">${ev.dateStr} · بواسطة: superhabibah</div>
+              <div class="row-sub">${esc(ev.sub)}</div>
+              <div class="row-sub">${ev.dateStr}</div>
             </div>
           </div>
           <div style="text-align:left">
@@ -2376,7 +2443,7 @@
       const methods = ['نقدي', 'بنك فلسطين', 'بال باي', 'جوال باي'];
 
       openModal(`<span>💵</span> تسجيل سداد`, `
-        <div class="row-sub" style="margin-bottom:10px;font-weight:700">${c.name}</div>
+        <div class="row-sub" style="margin-bottom:10px;font-weight:700">${esc(c.name)}</div>
         <div class="pay-due-bar">
           <span>المبلغ المستحق:</span>
           <span>${fmt(due)}</span>
@@ -2453,9 +2520,9 @@
 
       const salesRev = sales.reduce((a, b) => a + b.total, 0);
       const debtCol = dPays.reduce((a, b) => a + b.amount, 0);
-      const totalRev = salesRev + debtCol;
+      const totalRev = sales.reduce((a, b) => a + received(b), 0) + debtCol;
       const costTotal = sales.reduce((a, b) => a + (b.costTotal || 0), 0);
-      const netProfit = salesRev - costTotal;
+      const netProfit = salesRev - costTotal - dPays.reduce((a, b) => a + (b.discount || 0), 0);
       const margin = salesRev > 0 ? ((netProfit / salesRev) * 100).toFixed(1) : '0.0';
 
       $('repRev').textContent = fmt(totalRev);
@@ -2482,20 +2549,20 @@
       $('repOwedToUs').textContent = fmt(owedToUs);
       $('repWeOwe').textContent = fmt(weOwe);
 
-      $('debtPaymentsList').innerHTML = dPays.length ? dPays.map(d => `
+      $('debtPaymentsList').innerHTML = dPays.length ? dPays.slice(0, 200).map(d => `
         <div class="list-row">
           <div class="row-main">
             <span class="status-dot" style="background:var(--success-bg)">💵</span>
-            <div><b style="font-size:14px">${d.name}</b><div class="row-sub">${d.dateStr} · ${d.method}</div></div>
+            <div><b style="font-size:14px">${esc(d.name)}</b><div class="row-sub">${d.dateStr} · ${d.method}</div></div>
           </div>
           <strong style="color:var(--success);font-size:15px">${fmt(d.amount)}</strong>
         </div>
       `).join('') : '<div class="card empty">لا توجد سدادات ديون في هذه الفترة</div>';
 
-      $('reportSalesList').innerHTML = sales.length ? sales.map(s => `
+      $('reportSalesList').innerHTML = sales.length ? sales.slice(0, 200).map(s => `
         <div class="list-row" style="cursor:pointer" onclick="openSaleDetailsModal(${s.id})">
           <div>
-            <b style="font-size:14px">${s.customerName} <span class="inv-tag">#${s.id}</span>${(s.returnedTotal || 0) > 0 ? ' <span class="badge b-warning">مرتجع جزئي</span>' : ''}</b>
+            <b style="font-size:14px">${esc(s.customerName)} <span class="inv-tag">#${s.id}</span>${(s.returnedTotal || 0) > 0 ? ' <span class="badge b-warning">مرتجع جزئي</span>' : ''}</b>
             <div class="row-sub">${s.dateStr} · ${s.method}</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
@@ -2548,7 +2615,7 @@
         <div class="checkout-blue-box">
           <div style="display:flex;justify-content:space-between;font-size:13px;opacity:0.95;margin-bottom:6px">
             <span>العميل</span>
-            <b>${s.customerName}</b>
+            <b>${esc(s.customerName)}</b>
           </div>
           <div style="display:flex;justify-content:space-between;font-size:12px;opacity:0.88;margin-bottom:8px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.2)">
             <span>${s.dateStr}</span>
@@ -2575,7 +2642,7 @@
 
       openModal(`<span>↩️</span> إرجاع منتج`, `
         <div class="card" style="background:var(--surface-alt);margin-bottom:12px">
-          <b style="font-size:15px;display:block">${item.name}</b>
+          <b style="font-size:15px;display:block">${esc(item.name)}</b>
           <div class="row-sub">السعر: ${fmt(item.price)} · القابل للإرجاع: ${remQty}</div>
         </div>
         <div class="field">
@@ -2600,25 +2667,26 @@
       }
 
       const refundAmt = reqQty * Number(item.price || 0);
+      if (s.ratio == null) s.ratio = s.sub > 0 ? s.total / s.sub : 1;
       const refundCost = reqQty * Number(item.cost || 0);
-      const actualRefund = Math.min(Number(s.total || 0), refundAmt);
+      const actualRefund = r2(Math.min(Number(s.total || 0), refundAmt * s.ratio));
 
       item.returnedQty = Number(item.returnedQty || 0) + reqQty;
       s.sub = Math.max(0, Number(s.sub || 0) - refundAmt);
       s.total = Math.max(0, Number(s.total || 0) - actualRefund);
       s.costTotal = Math.max(0, Number(s.costTotal || 0) - refundCost);
-      s.itemsCount = Math.max(0, Number(s.itemsCount || 0) - reqQty);
+      s.itemsCount = countItems(s.items);
       s.returnedTotal = Number(s.returnedTotal || 0) + actualRefund;
 
       // Return quantity to product stock if not manual
       if (!item.isManual) {
         const prod = state.products.find(p => p.id === item.id);
-        if (prod) prod.qty = Number(prod.qty || 0) + reqQty;
+        if (prod) prod.qty = r3(Number(prod.qty || 0) + reqQty);
       }
 
       // Reduce customer debt if invoice was on credit
       if (s.method === 'دين') {
-        const custObj = state.customers.find(c => c.id === s.customerId || c.name === s.customerName);
+        const custObj = state.customers.find(c => owns(s, c, 'customerName'));
         if (custObj) custObj.balance = Number(custObj.balance || 0) - actualRefund;
       }
 
@@ -2664,15 +2732,15 @@
       const dPays = state.debtPayments.filter(d => isInPeriod(d.ts, currentReportPeriod));
       const salesRev = sales.reduce((a, b) => a + b.total, 0);
       const debtCol = dPays.reduce((a, b) => a + b.amount, 0);
-      const totalRev = salesRev + debtCol;
+      const totalRev = sales.reduce((a, b) => a + received(b), 0) + debtCol;
       const costTotal = sales.reduce((a, b) => a + (b.costTotal || 0), 0);
-      const netProfit = salesRev - costTotal;
+      const netProfit = salesRev - costTotal - dPays.reduce((a, b) => a + (b.discount || 0), 0);
       const owedToUs = state.customers.filter(c => c.balance > 0).reduce((a, b) => a + b.balance, 0);
 
       const salesRows = sales.length ? sales.map(s => `
         <tr>
           <td>#${s.id}</td>
-          <td>${s.customerName}</td>
+          <td>${esc(s.customerName)}</td>
           <td>${s.method}</td>
           <td>${s.dateStr}</td>
           <td>${fmt(s.total)}</td>
@@ -2681,7 +2749,7 @@
 
       const payRows = dPays.length ? dPays.map(p => `
         <tr>
-          <td>${p.name}</td>
+          <td>${esc(p.name)}</td>
           <td>${p.method}</td>
           <td>${p.dateStr}</td>
           <td>${fmt(p.amount)}</td>
@@ -2715,8 +2783,8 @@
       if (!c) return showToast('لم يتم العثور على العميل');
       const bal = Number(c.balance || 0);
       const balLabel = bal > 0.005 ? 'عليه' : (bal < -0.005 ? 'له' : 'الرصيد');
-      const allSales = state.sales.filter(s => s.customerId === c.id || s.customerName === c.name);
-      const allPays = state.debtPayments.filter(p => p.customerId === c.id || p.name === c.name);
+      const allSales = state.sales.filter(s => owns(s, c, 'customerName'));
+      const allPays = state.debtPayments.filter(p => owns(p, c, 'name'));
       const totPurchases = allSales.reduce((a, b) => a + b.total, 0);
       const totPays = allPays.reduce((a, b) => a + b.amount, 0);
       const totDisc = allSales.reduce((a, b) => a + (b.disc || 0), 0) + allPays.reduce((a, b) => a + (b.discount || 0), 0);
@@ -2727,7 +2795,7 @@
           ts: s.ts, dateStr: s.dateStr,
           title: s.method === 'دين' ? 'مشتريات (دين)' : 'مشتريات',
           detail: `فاتورة #${s.id} · ${s.method}`,
-          delta: s.method === 'دين' ? Math.max(0, s.total - (s.paid || 0)) : 0,
+          delta: s.method === 'دين' ? r2(s.total - (s.paid || 0)) : 0,
           amount: s.total, isCredit: false
         });
       });
@@ -2749,14 +2817,14 @@
         <tr>
           <td>${ev.dateStr}</td>
           <td>${ev.title}</td>
-          <td>${ev.detail}</td>
+          <td>${esc(ev.detail)}</td>
           <td>${ev.isCredit ? '-' : '+'} ${fmt(ev.amount)}</td>
           <td>${fmt(ev.runningAfter)}</td>
         </tr>
       `).join('') : '<tr><td colspan="5" style="text-align:center">لا توجد حركات مسجلة</td></tr>';
 
       const bodyHtml = `
-        <div class="pdf-meta" style="margin-bottom:12px">العميل: <b>${c.name}</b> ${c.phone ? '· ' + c.phone : ''}</div>
+        <div class="pdf-meta" style="margin-bottom:12px">العميل: <b>${esc(c.name)}</b> ${c.phone ? '· ' + c.phone : ''}</div>
         <div class="pdf-grid">
           <div class="pdf-box"><span>إجمالي المشتريات</span><strong>${fmt(totPurchases)}</strong></div>
           <div class="pdf-box"><span>إجمالي السداد</span><strong>${fmt(totPays)}</strong></div>
@@ -2812,6 +2880,7 @@
     }
     function confirmResetAll() {
       state = JSON.parse(JSON.stringify(emptyState));
+      $('posDiscountInput').value = 0;
       cart = [];
       selectedPosCustomerId = null;
       updatePosCustomerUI();
@@ -2834,14 +2903,22 @@
     }
 
     renderAll();
+    window.ready = (async () => {
+      const saved = await idbGet('state');
+      if (saved) state = saved; else await idbSet('state', state);
+      storageReady = true;
+      localStorage.removeItem(STORAGE_KEY);
+      navigator.storage?.persist?.();
+      renderAll();
+    })();
+    window.ready.catch(() => showToast('تعذّر فتح التخزين، لا تسجّل مبيعات وأعد فتح التطبيق'));
   </script>
 
   <!-- Firebase Cloud Sync (Auto Backup & Auto Restore via Google Auth + Firestore) -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
     import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
-
+    import { getFirestore, doc, getDoc, setDoc, onSnapshot, runTransaction, collection, query, where, Timestamp, serverTimestamp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js";
     const firebaseConfig = {
       apiKey: "AIzaSyDWgJ811GoA399eAf__jagJNPRpmguRm8I",
       authDomain: "supermarket-4bbfe.firebaseapp.com",
@@ -2850,249 +2927,171 @@
       messagingSenderId: "378128207270",
       appId: "1:378128207270:web:153fcc17fd7a7100079367"
     };
-
-    const setSyncUI = (title, sub, color) => {
-      const t = document.getElementById('fbSyncStatusTitle');
-      const s = document.getElementById('fbSyncStatusSub');
-      const d = document.getElementById('fbSyncDot');
-      if (t) t.textContent = title;
-      if (s) s.textContent = sub;
-      if (d) d.style.background = color;
-    };
-
-    const setAuthUI = (user) => {
-      const outBox = document.getElementById('fbSignedOutActions');
-      const inBox = document.getElementById('fbSignedInActions');
-      const avatarWrap = document.getElementById('fbUserAvatarWrap');
-      if (user) {
-        if (outBox) outBox.style.display = 'none';
-        if (inBox) inBox.style.display = 'flex';
-        if (avatarWrap) {
-          if (user.photoURL) {
-            avatarWrap.innerHTML = `<img src="${user.photoURL}" alt="" style="width:100%;height:100%;object-fit:cover">`;
-          } else {
-            const ch = (user.displayName || user.email || 'G')[0].toUpperCase();
-            avatarWrap.textContent = ch;
-            avatarWrap.style.fontWeight = '800';
-            avatarWrap.style.color = 'var(--primary)';
-          }
-        }
-      } else {
-        if (outBox) outBox.style.display = 'block';
-        if (inBox) inBox.style.display = 'none';
-        if (avatarWrap) avatarWrap.innerHTML = '☁️';
+    const COLS = ['products', 'customers', 'sales', 'debtPayments'];
+    const keyOf = { products: r => String(r.id), customers: r => String(r.id), sales: r => 's' + r.ts, debtPayments: r => `${r.customerId}-${r.ts}` };
+    const clone = (o) => o === undefined ? o : JSON.parse(JSON.stringify(o));
+    const same = (a, b) => a === b || (a && b && typeof a === 'object' && Object.keys({ ...a, ...b }).every(k => same(a[k], b[k])));
+    // keeps both devices' changes; stock and balances add up
+    const merge = (remote, local, base) => {
+      if (!base || same(local, base)) return remote;
+      const out = { ...remote };
+      for (const f in local) {
+        if (same(local[f], base[f])) continue;
+        out[f] = (f === 'qty' || f === 'balance') && typeof base[f] === 'number' ? Math.round((remote[f] + local[f] - base[f]) * 1000) / 1000 : local[f];
       }
+      return out;
     };
 
-    const formatNow = () => {
-      const now = new Date();
-      return now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const ui = (sub, color) => {
+      const u = user;
+      document.getElementById('fbSyncStatusTitle').textContent = u ? (u.displayName || u.email) : 'غير متصل بحساب جوجل';
+      document.getElementById('fbSyncStatusSub').textContent = sub;
+      document.getElementById('fbSyncDot').style.background = `var(--${color})`;
+      document.getElementById('fbSignedOutActions').style.display = u ? 'none' : 'block';
+      document.getElementById('fbSignedInActions').style.display = u ? 'flex' : 'none';
     };
 
-    const hasAnyData = (obj) => {
-      if (!obj) return false;
-      return (Array.isArray(obj.products) && obj.products.length > 0)
-        || (Array.isArray(obj.customers) && obj.customers.length > 0)
-        || (Array.isArray(obj.sales) && obj.sales.length > 0)
-        || (Array.isArray(obj.debtPayments) && obj.debtPayments.length > 0);
+    let user = null, meta = { shadow: {}, cursor: {}, owner: null, migrated: false };
+    let unsubs = [], timer = null, chain = Promise.resolve();
+    const app = initializeApp(firebaseConfig), auth = getAuth(app), db = getFirestore(app);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: 'select_account' });
+
+    const queue = (job) => (chain = chain.then(job).catch((err) => {
+      console.error('Firebase error:', err);
+      const code = err?.code || err?.message;
+      ui((code === 'permission-denied' ? 'انشر قواعد Firestore الجديدة'
+        : code === 'resource-exhausted' ? 'انتهى الحد اليومي المجاني، يكمل غداً' : 'تعذّرت المزامنة، ستعاد المحاولة') + ` (${code})`, 'danger');
+      schedule(30000);
+    }));
+    const saveMeta = () => idbSet('meta', meta);
+    const index = (col) => new Map(state[col].map(r => [keyOf[col](r), r]));
+    const dirty = () => COLS.flatMap(col => {
+      const local = index(col), sh = meta.shadow[col] ||= {};
+      return [...new Set([...local.keys(), ...Object.keys(sh)])].filter(k => !same(local.get(k), sh[k])).map(k => [col, k]);
+    });
+    const put = (map, k, rec) => rec ? map.set(k, rec) : map.delete(k);
+    const commitLocal = (col, map) => {
+      const list = [...map.values()].sort((a, b) => (b.ts || b.id) - (a.ts || a.id));
+      if (col === 'sales') {
+        const used = new Set();
+        let max = list.reduce((m, s) => Math.max(m, s.id), 0);
+        [...list].reverse().forEach(s => { if (used.has(s.id)) s.id = ++max; used.add(s.id); });
+        state.nextInvoiceNo = max + 1;
+      }
+      state[col] = list;
     };
 
-    const hasPendingSync = () => {
-      try { return localStorage.getItem('market_pos_pending_sync') === '1'; } catch (e) { return false; }
-    };
-
-    const clearPendingSync = () => {
-      try { localStorage.removeItem('market_pos_pending_sync'); } catch (e) {}
-    };
-
-    try {
-      const app = initializeApp(firebaseConfig);
-      const auth = getAuth(app);
-      const db = getFirestore(app);
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-
-      let currentUser = null;
-      let storeRef = null;
-      let unsubscribeSnap = null;
-      let pushTimer = null;
-      let isApplyingRemote = false;
-
-      const applyRemoteState = (remote, showRestoreToast = false) => {
-        isApplyingRemote = true;
-        state = {
-          ...emptyState,
-          ...remote,
-          products: Array.isArray(remote.products) ? remote.products : [],
-          customers: Array.isArray(remote.customers) ? remote.customers : [],
-          sales: Array.isArray(remote.sales) ? remote.sales : [],
-          debtPayments: Array.isArray(remote.debtPayments) ? remote.debtPayments : [],
-          nextInvoiceNo: Number(remote.nextInvoiceNo || 1),
-          updatedAt: Number(remote.updatedAt || Date.now())
-        };
-        clearPendingSync();
-        saveState(true);
-        renderAll();
-        isApplyingRemote = false;
-        if (showRestoreToast && typeof showToast === 'function') {
-          showToast('تمت استعادة بياناتك تلقائياً من السحابة');
-        }
-      };
-
-      const pushStateToCloud = async (showNotice = false) => {
-        if (!currentUser || !storeRef || isApplyingRemote) return;
-        if (!navigator.onLine) {
-          setSyncUI(currentUser.displayName || 'حساب جوجل', 'غير متصل بالإنترنت — سيُرفع تلقائياً عند العودة', 'var(--warning)');
-          return;
-        }
-        try {
-          setSyncUI(currentUser.displayName || currentUser.email || 'حساب جوجل', 'جاري النسخ التلقائي للسحابة...', 'var(--warning)');
-          const payload = JSON.parse(JSON.stringify(state));
-          payload.updatedAt = Number(state.updatedAt || Date.now());
-          payload.ownerEmail = currentUser.email || '';
-          await setDoc(storeRef, payload, { merge: false });
-          clearPendingSync();
-          setSyncUI(currentUser.displayName || currentUser.email || 'حساب جوجل', `مزامنة واستعادة تلقائية نشطة · ${formatNow()}`, 'var(--success)');
-          if (showNotice && typeof showToast === 'function') {
-            showToast('تمت المزامنة التلقائية بنجاح');
-          }
-        } catch (err) {
-          console.error('Firebase push error:', err);
-          setSyncUI(currentUser.displayName || 'حساب جوجل', 'تعذّر الحفظ في Firestore — سيُعاد تلقائياً', 'var(--danger)');
-          if (showNotice && typeof showToast === 'function') {
-            showToast('تعذّرت المزامنة — تأكد من تفعيل Firestore وقواعد الأمان');
-          }
-        }
-      };
-
-      const reconcileWithCloud = async (isInitialSignIn = false, showNotice = false) => {
-        if (!currentUser || !storeRef) return;
-        if (!navigator.onLine) {
-          setSyncUI(currentUser.displayName || 'حساب جوجل', 'وضع عدم الاتصال — التغييرات محفوظة محلياً', 'var(--warning)');
-          return;
-        }
-        try {
-          const snap = await getDoc(storeRef);
-          if (!snap.exists()) {
-            if (hasAnyData(state)) {
-              await pushStateToCloud(showNotice);
-            } else {
-              setSyncUI(currentUser.displayName || currentUser.email || 'حساب جوجل', `مزامنة تلقائية نشطة · ${formatNow()}`, 'var(--success)');
-            }
-            return;
-          }
-          const remote = snap.data();
-          const remoteTs = Number(remote.updatedAt || 0);
-          const localTs = Number(state.updatedAt || 0);
-          const localHasData = hasAnyData(state);
-          const remoteHasData = hasAnyData(remote);
-
-          // Auto-restore if local is empty and cloud has data, or cloud is strictly newer
-          if ((!localHasData && remoteHasData) || (remoteTs > localTs && !hasPendingSync())) {
-            applyRemoteState(remote, isInitialSignIn || showNotice);
-            setSyncUI(currentUser.displayName || currentUser.email || 'حساب جوجل', `تمت الاستعادة التلقائية · ${formatNow()}`, 'var(--success)');
-          } else if (hasPendingSync() || (localTs > remoteTs && localHasData)) {
-            await pushStateToCloud(showNotice);
-          } else {
-            setSyncUI(currentUser.displayName || currentUser.email || 'حساب جوجل', `مزامنة واستعادة تلقائية نشطة · ${formatNow()}`, 'var(--success)');
-            if (showNotice && typeof showToast === 'function') {
-              showToast('البيانات محدّثة بالكامل');
-            }
-          }
-        } catch (err) {
-          console.error('Firebase reconcile error:', err);
-          setSyncUI(currentUser.displayName || 'حساب جوجل', 'تحقق من تفعيل Firestore وقواعد الأمان', 'var(--danger)');
-        }
-      };
-
-      const startUserListener = async (user) => {
-        if (unsubscribeSnap) { unsubscribeSnap(); unsubscribeSnap = null; }
-        storeRef = doc(db, "users", user.uid);
-        await reconcileWithCloud(true, false);
-
-        unsubscribeSnap = onSnapshot(storeRef, (snap) => {
-          if (snap.metadata.hasPendingWrites || !snap.exists()) return;
-          const remote = snap.data();
-          const remoteTs = Number(remote.updatedAt || 0);
-          const localTs = Number(state.updatedAt || 0);
-          if (remoteTs > localTs && !isApplyingRemote) {
-            applyRemoteState(remote, false);
-            setSyncUI(user.displayName || user.email || 'حساب جوجل', `مزامنة واستعادة تلقائية نشطة · ${formatNow()}`, 'var(--success)');
-          }
-        }, (err) => {
-          console.error('Firebase listener error:', err);
-          setSyncUI(user.displayName || 'حساب جوجل', 'تحقق من تفعيل Firestore وقواعد الأمان', 'var(--danger)');
-        });
-      };
-
-      window.fbSchedulePush = () => {
-        if (!currentUser || !storeRef) return;
-        clearTimeout(pushTimer);
-        pushTimer = setTimeout(() => pushStateToCloud(false), 400);
-      };
-
-      window.fbSignInGoogle = async () => {
-        try {
-          setSyncUI('جاري تسجيل الدخول...', 'اختر حساب جوجل الخاص بك', 'var(--warning)');
-          await signInWithPopup(auth, provider);
-          if (typeof showToast === 'function') showToast('تم تسجيل الدخول بحساب جوجل بنجاح');
-        } catch (err) {
-          console.error('Google Sign-In error:', err);
-          setSyncUI('غير متصل بحساب جوجل', 'تعذّر تسجيل الدخول — تحقق من تفعيل Google في Authentication', 'var(--danger)');
-          if (err && err.code === 'auth/unauthorized-domain') {
-            showToast('أضف نطاق الموقع في Firebase > Authentication > Authorized domains');
-          } else if (err && err.code === 'auth/popup-blocked') {
-            showToast('المتصفح منع نافذة تسجيل الدخول — اسمح بالنوافذ المنبثقة');
-          } else if (err && err.code !== 'auth/popup-closed-by-user') {
-            showToast('تعذّر تسجيل الدخول بحساب جوجل');
-          }
-        }
-      };
-
-      window.fbSignOut = async () => {
-        try {
-          if (unsubscribeSnap) { unsubscribeSnap(); unsubscribeSnap = null; }
-          await signOut(auth);
-          if (typeof showToast === 'function') showToast('تم تسجيل الخروج من حساب جوجل');
-        } catch (err) {
-          console.error('Sign-out error:', err);
-          showToast('حدث خطأ أثناء تسجيل الخروج');
-        }
-      };
-
-      window.fbSyncNow = async () => {
-        if (!currentUser || !storeRef) {
-          return window.fbSignInGoogle();
-        }
-        await reconcileWithCloud(false, true);
-      };
-
-      // Automatically sync when internet returns or tab becomes active again
-      window.addEventListener('online', () => {
-        if (currentUser && storeRef) reconcileWithCloud(false, false);
+    const pushOne = async (col, k, map) => {
+      const sent = clone(map.get(k)), base = meta.shadow[col][k];
+      const ref = doc(db, 'users', user.uid, col, k);
+      const written = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref), r = snap.exists() ? snap.data() : null;
+        if (r?.del) return null;
+        const data = !sent ? null : r ? merge(r.data, sent, base) : sent;
+        tx.set(ref, data ? { data, del: false, u: serverTimestamp() } : { del: true, u: serverTimestamp() });
+        return data;
       });
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible' && currentUser && storeRef) {
-          reconcileWithCloud(false, false);
-        }
-      });
+      const now = index(col), cur = now.get(k);
+      put(now, k, written && (same(cur, sent) ? clone(written) : cur && merge(written, cur, sent)));
+      commitLocal(col, now);
+      if (written) meta.shadow[col][k] = clone(written); else delete meta.shadow[col][k];
+    };
 
-      onAuthStateChanged(auth, (user) => {
-        currentUser = user;
-        setAuthUI(user);
-        if (user) {
-          setSyncUI(user.displayName || user.email || 'حساب جوجل', 'جاري الاستعادة والمزامنة التلقائية...', 'var(--warning)');
-          startUserListener(user);
-        } else {
-          if (unsubscribeSnap) { unsubscribeSnap(); unsubscribeSnap = null; }
-          storeRef = null;
-          setSyncUI('غير متصل بحساب جوجل', 'سجّل الدخول بحساب جوجل لتفعيل النسخ والاستعادة التلقائية', 'var(--warning)');
-        }
+    const push = () => queue(async () => {
+      if (!user) return;
+      if (!unsubs.length) { start(); return; }
+      if (!navigator.onLine) return ui('غير متصل — سيُرفع عند العودة', 'warning');
+      const list = dirty();
+      for (let i = 0; i < list.length; i += 10) {
+        if (list.length > 10) ui(`جاري الرفع ${i} من ${list.length}`, 'warning');
+        const results = await Promise.allSettled(list.slice(i, i + 10).map(([col, k]) => pushOne(col, k, index(col))));
+        saveState(true); await saveMeta();
+        const bad = results.find(r => r.status === 'rejected');
+        if (bad) throw bad.reason;
+      }
+      if (list.length) renderAll();
+      if (!meta.migrated) {
+        await setDoc(doc(db, 'users', user.uid), { v2: true }, { merge: true });
+        meta.migrated = true; await saveMeta();
+      }
+      ui('مزامنة تلقائية نشطة · ' + new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }), 'success');
+    });
+    const schedule = (ms = 600) => { clearTimeout(timer); timer = setTimeout(push, ms); };
+
+    const pull = (col, snap) => queue(async () => {
+      const map = index(col), sh = meta.shadow[col] ||= {};
+      let changed = false;
+      snap.docChanges().forEach(({ type, doc: d }) => {
+        if (type === 'removed' || d.metadata.hasPendingWrites) return;
+        const r = d.data(), k = d.id;
+        meta.cursor[col] = Math.max(meta.cursor[col] || 0, r.u.toMillis());
+        if (r.del ? !map.has(k) && !sh[k] : same(r.data, sh[k])) return;
+        changed = true;
+        if (r.del) { map.delete(k); delete sh[k]; return; }
+        const mine = map.get(k);
+        // a record deleted here stays deleted
+        if (!(sh[k] && !mine)) map.set(k, mine ? merge(r.data, mine, sh[k]) : clone(r.data));
+        sh[k] = clone(r.data);
       });
-    } catch (err) {
-      console.error('Firebase init error:', err);
-      setSyncUI('حفظ محلي فقط', 'تعذّر تشغيل خدمة Firebase', 'var(--danger)');
-    }
+      if (changed) { commitLocal(col, map); saveState(true); renderAll(); }
+      await saveMeta();
+      schedule();
+    });
+
+    // one-time move from the old single-document format
+    const migrate = async () => {
+      const snap = await getDoc(doc(db, 'users', user.uid));
+      const d = snap.exists() ? snap.data() : null;
+      if (!d || d.v2) return;
+      const old = d.gz ? JSON.parse(await new Response(new Blob([d.gz.toUint8Array()]).stream().pipeThrough(new DecompressionStream('gzip'))).text()) : d;
+      const keepMine = localStorage.getItem('market_pos_pending_sync') === '1';
+      for (const col of COLS) {
+        if (!old[col]?.length) continue;
+        const map = keepMine ? index(col) : new Map();
+        old[col].forEach(r => { if (!map.has(keyOf[col](r))) map.set(keyOf[col](r), r); });
+        commitLocal(col, map);
+      }
+      saveState(true); renderAll();
+    };
+
+    const stop = () => { unsubs.forEach(f => f()); unsubs = []; clearTimeout(timer); };
+    const start = async () => {
+      stop();
+      await window.ready;
+      const saved = await idbGet('meta');
+      if (saved) meta = saved;
+      if (meta.owner && meta.owner !== user.uid) {
+        exportBackup();
+        state = clone(emptyState); cart = []; selectedPosCustomerId = null;
+        meta = { shadow: {}, cursor: {}, migrated: false };
+        saveState(true); renderAll();
+      }
+      meta.owner = user.uid;
+      await saveMeta();
+      ui('جاري المزامنة...', 'warning');
+      queue(async () => {
+        if (!meta.migrated) await migrate();
+        unsubs = COLS.map(col => onSnapshot(
+          query(collection(db, 'users', user.uid, col), where('u', '>', Timestamp.fromMillis(Math.max(0, (meta.cursor[col] || 0) - 60000)))),
+          (snap) => pull(col, snap), (err) => { stop(); queue(() => { throw err; }); }));
+        schedule();
+      });
+    };
+
+    window.fbSchedulePush = () => { if (user) schedule(); };
+    window.fbSignInGoogle = async () => {
+      try { await signInWithPopup(auth, provider); }
+      catch (err) { console.error(err); showToast(`تعذّر تسجيل الدخول (${err.code})`); }
+    };
+    window.fbSignOut = async () => { stop(); await signOut(auth); showToast('تم تسجيل الخروج'); };
+    window.fbSyncNow = () => user ? (unsubs.length ? push() : start()) : window.fbSignInGoogle();
+    window.addEventListener('online', () => { if (user) window.fbSyncNow(); });
+    onAuthStateChanged(auth, (u) => {
+      user = u;
+      if (u) start();
+      else { stop(); ui('سجّل الدخول لتفعيل النسخ والاستعادة', 'warning'); }
+    });
   </script>
   <script>
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {

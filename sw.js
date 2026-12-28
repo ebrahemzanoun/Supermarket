@@ -1,4 +1,4 @@
-const CACHE_NAME = 'market-pos-offline-v3';
+const CACHE_NAME = 'market-pos-offline-v5';
 const APP_ASSETS = [
   './',
   './index.html',
@@ -7,9 +7,11 @@ const APP_ASSETS = [
   './icon-512.png'
 ];
 
+const SDK = ['app', 'auth', 'firestore'].map((n) => `https://www.gstatic.com/firebasejs/13.5.1/firebase-${n}.js`);
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_ASSETS).then(() => cache.addAll(SDK).catch(() => {}))).then(() => self.skipWaiting())
   );
 });
 
@@ -52,7 +54,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   // Same-origin static assets & fonts: cache-first with runtime caching
-  if (url.origin === self.location.origin || url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
+  if (url.origin === self.location.origin || url.href.startsWith('https://www.gstatic.com/firebasejs/') || url.hostname.includes('fonts.googleapis.com') || url.hostname.includes('fonts.gstatic.com')) {
     event.respondWith(
       caches.match(req).then((cached) => {
         if (cached) return cached;
